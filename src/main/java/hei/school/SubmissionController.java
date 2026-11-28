@@ -98,8 +98,10 @@ public class SubmissionController {
         if (row.get("raw_points") != null) {
             double raw = ((BigDecimal) row.get("raw_points")).doubleValue();
             double max = ((BigDecimal) row.get("max_points")).doubleValue();
+            double factor = LatePenalty.factor(deadline, submittedAt).doubleValue();
             result.put("rawPoints", raw);
-            result.put("grade", Math.round(raw / max * 20 * 10) / 10.0);
+            result.put("grade", Math.round(raw / max * 20 * factor * 10) / 10.0);
+            result.put("penaltyPercent", LatePenalty.percent(deadline, submittedAt));
             result.put("feedback", row.get("feedback"));
         }
         return ResponseEntity.ok(result);
@@ -130,14 +132,15 @@ public class SubmissionController {
         jdbcTemplate.update("UPDATE submission SET raw_points = ?, feedback = ?, graded_at = now() WHERE id = ?",
                 points, feedback, id);
 
-        // grade out of 20
-        double grade = Math.round(points / max * 20 * 10) / 10.0;
-
         LocalDate deadline = ((java.sql.Date) row.get("deadline")).toLocalDate();
         LocalDateTime submittedAt = ((Timestamp) row.get("submitted_at")).toLocalDateTime();
         boolean late = submittedAt.toLocalDate().isAfter(deadline);
 
-        // notify the student by email
+        int penalty = LatePenalty.percent(deadline, submittedAt);
+        double factor = LatePenalty.factor(deadline, submittedAt).doubleValue();
+        double grade = Math.round(points / max * 20 * factor * 10) / 10.0;
+
+
         String fullName = (String) row.get("full_name");
         String firstName = fullName.split(" ")[0];
         String title = (String) row.get("title");
@@ -147,6 +150,9 @@ public class SubmissionController {
         message.setSubject("Kilasy : nouvelle note pour " + title);
         String text = "Bonjour " + firstName + ",\n\n"
                 + "Ta note pour « " + title + " » est disponible : " + grade + "/20.\n";
+        if (penalty > 0) {
+            text += "(Une pénalité de retard de " + penalty + " % a été appliquée.)\n";
+        }
         if (feedback != null && !feedback.isBlank()) {
             text += "\nCommentaire de l'enseignant : " + feedback + "\n";
         }
@@ -161,6 +167,7 @@ public class SubmissionController {
         result.put("maxPoints", max);
         result.put("grade", grade);
         result.put("late", late);
+        result.put("penaltyPercent", penalty);
         result.put("feedback", feedback);
         return ResponseEntity.ok(result);
     }
