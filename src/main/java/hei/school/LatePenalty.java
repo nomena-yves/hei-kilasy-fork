@@ -11,12 +11,19 @@ public final class LatePenalty {
     }
 
     public static long lateDays(LocalDate deadline, LocalDateTime submittedAt) {
+        if (deadline == null) {
+            return 0; // exercice sans échéance : pas de pénalité
+        }
         LocalDateTime cutoff = deadline.plusDays(1).atStartOfDay();
         if (submittedAt.isBefore(cutoff)) {
             return 0;
         }
         long seconds = Duration.between(cutoff, submittedAt).getSeconds();
         return Math.max(1, (seconds + 86_399) / 86_400);
+    }
+
+    public static LocalDate date(Object sqlDate) {
+        return sqlDate == null ? null : ((java.sql.Date) sqlDate).toLocalDate();
     }
 
     public static int percent(LocalDate deadline, LocalDateTime submittedAt) {

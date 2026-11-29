@@ -1,6 +1,9 @@
 package hei.school;
 
+import java.math.BigDecimal;
+import java.sql.Timestamp;
 import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -8,9 +11,12 @@ import java.util.Map;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.ResponseEntity;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.mail.SimpleMailMessage;
+import org.springframework.mail.javamail.JavaMailSender;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RestController;
 
@@ -29,7 +35,8 @@ public class ExerciseController {
             e.setTitle(rs.getString("title"));
             e.setDescription(rs.getString("description"));
             e.setMaxPoints(rs.getDouble("max_points"));
-            e.setDeadline(rs.getDate("deadline").toLocalDate());
+            e.setDeadline(rs.getDate("deadline") == null ? null : rs.getDate("deadline").toLocalDate());
+            e.setDurationMinutes(rs.getObject("duration_minutes", Integer.class));
             return e;
         });
     }
@@ -43,7 +50,8 @@ public class ExerciseController {
             e.setTitle(rs.getString("title"));
             e.setDescription(rs.getString("description"));
             e.setMaxPoints(rs.getDouble("max_points"));
-            e.setDeadline(rs.getDate("deadline").toLocalDate());
+            e.setDeadline(rs.getDate("deadline") == null ? null : rs.getDate("deadline").toLocalDate());
+            e.setDurationMinutes(rs.getObject("duration_minutes", Integer.class));
             return e;
         }, id);
         if (found.isEmpty()) {
@@ -58,17 +66,26 @@ public class ExerciseController {
         if (title == null || title.trim().isEmpty()) {
             return ResponseEntity.badRequest().body(Map.of("error", "Le titre est obligatoire"));
         }
-        if (body.get("deadline") == null) {
-            return ResponseEntity.badRequest().body(Map.of("error", "L'échéance est obligatoire (format AAAA-MM-JJ)"));
+        LocalDate deadline = null;
+        if (body.get("deadline") != null) {
+            try {
+                deadline = LocalDate.parse((String) body.get("deadline"));
+            } catch (Exception ex) {
+                return ResponseEntity.badRequest().body(Map.of("error", "L'échéance doit être au format AAAA-MM-JJ"));
+            }
+            if (deadline.isBefore(LocalDate.now())) {
+                return ResponseEntity.badRequest().body(Map.of("error", "L'échéance doit être dans le futur"));
+            }
         }
-        LocalDate deadline;
-        try {
-            deadline = LocalDate.parse((String) body.get("deadline"));
-        } catch (Exception ex) {
-            return ResponseEntity.badRequest().body(Map.of("error", "L'échéance est obligatoire (format AAAA-MM-JJ)"));
+        Integer durationMinutes = null;
+        if (body.get("durationMinutes") != null) {
+            durationMinutes = ((Number) body.get("durationMinutes")).intValue();
+            if (durationMinutes <= 0) {
+                return ResponseEntity.badRequest().body(Map.of("error", "La durée doit être positive (en minutes)"));
+            }
         }
-        if (deadline.isBefore(LocalDate.now())) {
-            return ResponseEntity.badRequest().body(Map.of("error", "L'échéance doit être dans le futur"));
+        if (deadline == null && durationMinutes == null) {
+            return ResponseEntity.badRequest().body(Map.of("error", "Il faut une échéance (AAAA-MM-JJ) ou une durée en minutes"));
         }
         double maxPoints = 20;
         if (body.get("maxPoints") != null) {
@@ -84,8 +101,9 @@ public class ExerciseController {
         }
 
         jdbcTemplate.update(
-                "INSERT INTO exercise (teacher_id, title, description, max_points, deadline) VALUES (?, ?, ?, ?, ?)",
-                teacherId, title, body.get("description"), maxPoints, java.sql.Date.valueOf(deadline));
+                "INSERT INTO exercise (teacher_id, title, description, max_points, deadline, duration_minutes) VALUES (?, ?, ?, ?, ?, ?)",
+                teacherId, title, body.get("description"), maxPoints,
+                deadline == null ? null : java.sql.Date.valueOf(deadline), durationMinutes);
         Long id = jdbcTemplate.queryForObject("SELECT max(id) FROM exercise", Long.class);
 
         Map<String, Object> result = new HashMap<>();
@@ -93,6 +111,7 @@ public class ExerciseController {
         result.put("title", title);
         result.put("maxPoints", maxPoints);
         result.put("deadline", deadline);
+        result.put("durationMinutes", durationMinutes);
         System.out.println("Nouvel exercice créé : " + title + " (id " + id + ")");
         return ResponseEntity.status(201).body(result);
     }

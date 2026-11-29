@@ -4,12 +4,14 @@ import java.time.LocalDate;
 
 public class Exercise {
 
+
     private Long id;
     private Long teacherId;
     private String title;
     private String description;
     private double maxPoints;
     private LocalDate deadline;
+    private Integer durationMinutes;
 
     public Long getId() {
         return id;
@@ -57,5 +59,13 @@ public class Exercise {
 
     public void setDeadline(LocalDate deadline) {
         this.deadline = deadline;
+    }
+
+    public Integer getDurationMinutes() {
+        return durationMinutes;
+    }
+
+    public void setDurationMinutes(Integer durationMinutes) {
+        this.durationMinutes = durationMinutes;
     }
 }

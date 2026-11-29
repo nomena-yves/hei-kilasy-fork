@@ -22,7 +22,6 @@ import org.springframework.web.bind.annotation.RestController;
 
 @RestController
 public class SubmissionController {
-
     @Autowired
     private JdbcTemplate jdbcTemplate;
 
@@ -31,6 +30,47 @@ public class SubmissionController {
 
     @Autowired
     private KilasyApplication.SmsSender smsSender;
+
+    @PostMapping("/exercises/{id}/start")
+    public ResponseEntity<?> start(@PathVariable long id, @RequestBody Map<String, Object> body) {
+        if (body.get("studentId") == null) {
+            return ResponseEntity.badRequest().body(Map.of("error", "studentId est obligatoire"));
+        }
+        long studentId = ((Number) body.get("studentId")).longValue();
+
+        List<Map<String, Object>> exercises = jdbcTemplate.queryForList("SELECT * FROM exercise WHERE id = ?", id);
+        if (exercises.isEmpty()) {
+            return ResponseEntity.status(404).body(Map.of("error", "Exercice introuvable"));
+        }
+        Integer duration = (Integer) exercises.get(0).get("duration_minutes");
+        if (duration == null) {
+            return ResponseEntity.badRequest().body(Map.of("error", "Cet exercice n'est pas minuté"));
+        }
+        List<Map<String, Object>> students = jdbcTemplate.queryForList("SELECT * FROM student WHERE id = ?", studentId);
+        if (students.isEmpty()) {
+            return ResponseEntity.status(404).body(Map.of("error", "Étudiant introuvable"));
+        }
+        Integer already = jdbcTemplate.queryForObject(
+                "SELECT count(*) FROM submission WHERE exercise_id = ? AND student_id = ?", Integer.class, id, studentId);
+        if (already != null && already > 0) {
+            return ResponseEntity.status(409).body(Map.of("error", "Cet étudiant a déjà soumis cet exercice"));
+        }
+
+        // un second appel ne relance pas le décompte
+        int inserted = jdbcTemplate.update(
+                "INSERT INTO exercise_start (exercise_id, student_id, started_at) VALUES (?, ?, ?) "
+                        + "ON CONFLICT (exercise_id, student_id) DO NOTHING",
+                id, studentId, Timestamp.valueOf(LocalDateTime.now()));
+        LocalDateTime startedAt = jdbcTemplate.queryForObject(
+                "SELECT started_at FROM exercise_start WHERE exercise_id = ? AND student_id = ?",
+                Timestamp.class, id, studentId).toLocalDateTime();
+
+        Map<String, Object> result = new HashMap<>();
+        result.put("startedAt", startedAt);
+        result.put("durationMinutes", duration);
+        result.put("endsAt", startedAt.plusMinutes(duration));
+        return ResponseEntity.status(inserted == 1 ? 201 : 200).body(result);
+    }
 
     @PostMapping("/exercises/{id}/submissions")
     public ResponseEntity<?> submit(@PathVariable long id, @RequestBody Map<String, Object> body) {
@@ -61,9 +101,27 @@ public class SubmissionController {
             return ResponseEntity.status(409).body(Map.of("error", "Cet étudiant a déjà soumis cet exercice"));
         }
 
-        LocalDate deadline = ((java.sql.Date) exercises.get(0).get("deadline")).toLocalDate();
+        LocalDate deadline = LatePenalty.date(exercises.get(0).get("deadline"));
         LocalDateTime now = LocalDateTime.now();
-        boolean late = now.toLocalDate().isAfter(deadline);
+
+        // exercice minuté : il faut avoir démarré et rendre avant la fin de la durée
+        Integer duration = (Integer) exercises.get(0).get("duration_minutes");
+        if (duration != null) {
+            List<Map<String, Object>> starts = jdbcTemplate.queryForList(
+                    "SELECT started_at FROM exercise_start WHERE exercise_id = ? AND student_id = ?", id, studentId);
+            if (starts.isEmpty()) {
+                return ResponseEntity.status(422).body(Map.of("error",
+                        "Exercice minuté : il faut d'abord le démarrer (POST /exercises/" + id + "/start)"));
+            }
+            LocalDateTime end = ((Timestamp) starts.get(0).get("started_at")).toLocalDateTime().plusMinutes(duration);
+            if (now.isAfter(end)) {
+                return ResponseEntity.status(422).body(Map.of("error",
+                        "Temps écoulé : la durée de " + duration + " minutes s'est terminée à "
+                                + end.toLocalTime().withNano(0)));
+            }
+        }
+
+        boolean late = deadline != null && now.toLocalDate().isAfter(deadline);
 
         jdbcTemplate.update(
                 "INSERT INTO submission (exercise_id, student_id, content, repo_url, submitted_at) VALUES (?, ?, ?, ?, ?)",
@@ -87,7 +145,7 @@ public class SubmissionController {
             return ResponseEntity.status(404).body(Map.of("error", "Soumission introuvable"));
         }
         Map<String, Object> row = rows.get(0);
-        LocalDate deadline = ((java.sql.Date) row.get("deadline")).toLocalDate();
+        LocalDate deadline = LatePenalty.date(row.get("deadline"));
         LocalDateTime submittedAt = ((Timestamp) row.get("submitted_at")).toLocalDateTime();
 
         Map<String, Object> result = new HashMap<>();
@@ -97,7 +155,7 @@ public class SubmissionController {
         result.put("content", row.get("content"));
         result.put("repoUrl", row.get("repo_url"));
         result.put("submittedAt", submittedAt);
-        result.put("late", submittedAt.toLocalDate().isAfter(deadline));
+        result.put("late", deadline != null && submittedAt.toLocalDate().isAfter(deadline));
         if (row.get("raw_points") != null) {
             double raw = ((BigDecimal) row.get("raw_points")).doubleValue();
             double max = ((BigDecimal) row.get("max_points")).doubleValue();
@@ -135,15 +193,15 @@ public class SubmissionController {
         jdbcTemplate.update("UPDATE submission SET raw_points = ?, feedback = ?, graded_at = now() WHERE id = ?",
                 points, feedback, id);
 
-        LocalDate deadline = ((java.sql.Date) row.get("deadline")).toLocalDate();
+        LocalDate deadline = LatePenalty.date(row.get("deadline"));
         LocalDateTime submittedAt = ((Timestamp) row.get("submitted_at")).toLocalDateTime();
-        boolean late = submittedAt.toLocalDate().isAfter(deadline);
+        boolean late = deadline != null && submittedAt.toLocalDate().isAfter(deadline);
 
         int penalty = LatePenalty.percent(deadline, submittedAt);
         double factor = LatePenalty.factor(deadline, submittedAt).doubleValue();
         double grade = Math.round(points / max * 20 * factor * 10) / 10.0;
 
-
+        // notify the student by email
         String fullName = (String) row.get("full_name");
         String firstName = fullName.split(" ")[0];
         String title = (String) row.get("title");
@@ -170,10 +228,10 @@ public class SubmissionController {
                 smsSender.send(phone, "Votre note pour « " + title + " » est disponible : "
                         + String.valueOf(grade).replace('.', ',') + "/20.");
             } catch (Exception ex) {
+                // la note est déjà enregistrée : un échec SMS ne doit pas la remettre en cause
                 System.out.println("Échec de l'envoi du SMS à " + phone + " : " + ex.getMessage());
             }
         }
-
 
         Map<String, Object> result = new HashMap<>();
         result.put("id", id);
